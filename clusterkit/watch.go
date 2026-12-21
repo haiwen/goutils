@@ -3,7 +3,6 @@ package clusterkit
 import (
 	"context"
 	"fmt"
-	"math"
 	"time"
 
 	etcd "go.etcd.io/etcd/client/v3"
@@ -20,19 +19,41 @@ func WatchAssigns(ctx context.Context, rev int64) Iter[int64] {
 	return WatchUpdates(ctx, rev, key, true)
 }
 
-func WatchUpdates(ctx context.Context, rev int64, key string, prefix bool) Iter[int64] {
-	return NewIter(func(yield func(int64) bool) error {
+type WatchOptions struct {
+	// StartRevision specifies the first etcd revision to watch. Set it to
+	// WatchUpdate.Revision + 1 to resume watching after a previous update. A value
+	// of 0 starts watching at the server's current revision.
+	StartRevision int64
+	Prefix        bool
+	// Debounce batches events arriving within this quiet window into one
+	// WatchUpdate; <= 0 yields each non-empty response immediately. Continuous
+	// events can delay delivery.
+	Debounce time.Duration
+}
+
+// WatchUpdate holds batched events and the last event's Kv.ModRevision.
+type WatchUpdate struct {
+	Events   []*etcd.Event
+	Revision int64
+}
+
+// Watch yields WatchUpdates for key (or keys prefixed by key when opts.Prefix
+// is set) starting at opts.StartRevision, batched according to opts.Debounce.
+// Iteration starts the watch; ctx cancellation or an error discards any pending
+// batch. The caller must check Iter.Error after iteration ends.
+func Watch(ctx context.Context, key string, opts WatchOptions) Iter[WatchUpdate] {
+	return NewIter(func(yield func(WatchUpdate) bool) error {
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
 		ctx = etcd.WithRequireLeader(ctx)
-		opts := []etcd.OpOption{etcd.WithRev(rev + 1)}
-		if prefix {
-			opts = append(opts, etcd.WithPrefix())
+		watchOpts := []etcd.OpOption{etcd.WithRev(opts.StartRevision)}
+		if opts.Prefix {
+			watchOpts = append(watchOpts, etcd.WithPrefix())
 		}
 
 		timer := time.AfterFunc(timeout, cancel)
-		watch := client.Watch(ctx, key, opts...)
+		watch := client.Watch(ctx, key, watchOpts...)
 		session, err := concurrency.NewSession(client,
 			concurrency.WithContext(ctx),
 			concurrency.WithTTL(3),
@@ -43,9 +64,10 @@ func WatchUpdates(ctx context.Context, rev int64, key string, prefix bool) Iter[
 		}
 		defer session.Close()
 
-		timer = time.NewTimer(time.Duration(math.MaxInt64))
-		defer timer.Stop()
-		var rev int64
+		debounce := time.NewTimer(opts.Debounce)
+		debounce.Stop()
+		defer debounce.Stop()
+		var update WatchUpdate
 		for {
 			select {
 			case <-ctx.Done():
@@ -64,68 +86,62 @@ func WatchUpdates(ctx context.Context, rev int64, key string, prefix bool) Iter[
 				if len(item.Events) == 0 {
 					continue
 				}
-				rev = item.Header.Revision
+				update.Revision = item.Events[len(item.Events)-1].Kv.ModRevision
+				if opts.Debounce <= 0 {
+					update.Events = item.Events
+					if !yield(update) {
+						return nil
+					}
+					continue
+				}
+				update.Events = append(update.Events, item.Events...)
 
-				// Because etcd imposes a limit on the number of operations per
-				// transaction, a single update may be divided across multiple
-				// transactions. A timer is used to batch these transactions
-				// together.
-				timer.Reset(time.Second)
+				// Etcd may split one logical update across transactions due to op limits.
+				debounce.Reset(opts.Debounce)
 
-			case <-timer.C:
-				if !yield(rev) {
+			case <-debounce.C:
+				if !yield(update) {
 					return nil
 				}
+				update = WatchUpdate{}
 			}
 		}
 	})
 }
 
-// WatchEvents watches every etcd event after rev without batching.
+// WatchUpdates yields the last event's Kv.ModRevision of each 1s-debounced
+// batch for key (or key prefix when prefix is true) starting at rev + 1.
+func WatchUpdates(ctx context.Context, rev int64, key string, prefix bool) Iter[int64] {
+	return NewIter(func(yield func(int64) bool) error {
+		it := Watch(ctx, key, WatchOptions{
+			StartRevision: rev + 1,
+			Prefix:        prefix,
+			Debounce:      time.Second,
+		})
+		for update := range it.Range() {
+			if !yield(update.Revision) {
+				break
+			}
+		}
+		return it.Error()
+	})
+}
+
+// WatchEvents yields each unbatched event for key (or key prefix when prefix is
+// true) starting at rev + 1.
 func WatchEvents(ctx context.Context, rev int64, key string, prefix bool) Iter[*etcd.Event] {
 	return NewIter(func(yield func(*etcd.Event) bool) error {
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-
-		ctx = etcd.WithRequireLeader(ctx)
-		opts := []etcd.OpOption{etcd.WithRev(rev + 1)}
-		if prefix {
-			opts = append(opts, etcd.WithPrefix())
-		}
-
-		timer := time.AfterFunc(timeout, cancel)
-		watch := client.Watch(ctx, key, opts...)
-		session, err := concurrency.NewSession(client,
-			concurrency.WithContext(ctx),
-			concurrency.WithTTL(3),
-		)
-		timer.Stop()
-		if err != nil {
-			return fmt.Errorf("failed to watch etcd: %w", err)
-		}
-		defer session.Close()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return nil
-
-			case <-session.Done():
-				return fmt.Errorf("etcd session closed")
-
-			case item, ok := <-watch:
-				if !ok {
-					return fmt.Errorf("etcd watch channel closed")
-				}
-				if item.Err() != nil {
-					return fmt.Errorf("failed to watch etcd: %w", item.Err())
-				}
-				for _, event := range item.Events {
-					if !yield(event) {
-						return nil
-					}
+		it := Watch(ctx, key, WatchOptions{
+			StartRevision: rev + 1,
+			Prefix:        prefix,
+		})
+		for update := range it.Range() {
+			for _, event := range update.Events {
+				if !yield(event) {
+					return nil
 				}
 			}
 		}
+		return it.Error()
 	})
 }
