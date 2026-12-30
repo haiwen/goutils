@@ -3,6 +3,7 @@ package objclient
 import (
 	"context"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -66,7 +67,8 @@ type TimeoutReader struct {
 	c      io.Closer
 	cancel context.CancelFunc
 	readed atomic.Int64
-	closed atomic.Bool
+	once   sync.Once
+	done   chan struct{}
 }
 
 // newTimeoutReader returns a new timeout reader.
@@ -76,6 +78,7 @@ func newTimeoutReader(r io.Reader, c io.Closer, cancel context.CancelFunc) io.Re
 	reader.r = r
 	reader.c = c
 	reader.cancel = cancel
+	reader.done = make(chan struct{})
 
 	go reader.timer()
 
@@ -104,12 +107,15 @@ func (reader *TimeoutReader) Read(data []byte) (int, error) {
 }
 
 func (reader *TimeoutReader) Close() error {
-	reader.closed.Store(true)
-	reader.cancel()
-	if reader.c != nil {
-		reader.c.Close()
-	}
-	return nil
+	var err error
+	reader.once.Do(func() {
+		close(reader.done)
+		reader.cancel()
+		if reader.c != nil {
+			err = reader.c.Close()
+		}
+	})
+	return err
 }
 
 func (reader *TimeoutReader) timer() {
@@ -117,10 +123,10 @@ func (reader *TimeoutReader) timer() {
 	defer ticker.Stop()
 
 	for {
-		<-ticker.C
-
-		if reader.closed.Load() {
+		select {
+		case <-reader.done:
 			return
+		case <-ticker.C:
 		}
 
 		readed := reader.readed.Swap(0)
