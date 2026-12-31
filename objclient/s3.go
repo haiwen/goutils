@@ -126,7 +126,7 @@ func (client *S3Client) Read(ctx context.Context, key string) (io.ReadCloser, er
 
 func (client *S3Client) Write(ctx context.Context, key string, r io.Reader, o *WriteOptions) error {
 	if o == nil || o.Size == 0 {
-		// The minio client will consume memory heavily without knowning the size.
+		// The minio client will consume memory heavily without knowing the size.
 		return errors.New("the size option must be specified")
 	}
 

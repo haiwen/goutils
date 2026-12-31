@@ -20,7 +20,7 @@ type Client interface {
 	Exist(ctx context.Context, key string) (bool, error)
 	Remove(ctx context.Context, keys ...string) error
 
-	// Empty prefix will list every objects in the bucket. Otherwise, the
+	// Empty prefix will list every object in the bucket. Otherwise, the
 	// prefix should end with a "/".
 	List(ctx context.Context, prefix string) ([]ObjectItem, error)
 	Info(ctx context.Context, key string) (*ObjectInfo, error)
